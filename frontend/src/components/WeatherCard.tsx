@@ -1,4 +1,5 @@
 import {
+  CalendarDaysIcon,
   EyeIcon,
   SunriseIcon,
   SunsetIcon,
@@ -9,6 +10,8 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { OPEN_WEATHER_API_KEY } from "../constants";
+import { FORECAST_DAYS } from "../api/forecast";
+import { FORECAST_PANEL_ID } from "./ForecastPanel";
 
 type WeatherData = {
   coord: {
@@ -45,7 +48,13 @@ type WeatherData = {
   name: string;
 };
 
-const WeatherCard = ({ city }: { city: string }) => {
+type WeatherCardProps = {
+  city: string;
+  isSelected: boolean;
+  onSelect: () => void;
+};
+
+const WeatherCard = ({ city, isSelected, onSelect }: WeatherCardProps) => {
   const [data, setData] = useState<WeatherData | null>(null);
 
   useEffect(() => {
@@ -71,7 +80,11 @@ const WeatherCard = ({ city }: { city: string }) => {
   if (!data) return null;
 
   return (
-    <div className="max-w-md mx-auto bg-white rounded-xl shadow-lg overflow-hidden w-full">
+    <div
+      className={`max-w-md mx-auto bg-white rounded-xl shadow-lg overflow-hidden w-full ${
+        isSelected ? "ring-4 ring-blue-500" : ""
+      }`}
+    >
       <div className="bg-gradient-to-r from-blue-500 to-blue-600 px-6 py-4">
         <div className="flex items-center justify-between">
           <div>
@@ -180,6 +193,22 @@ const WeatherCard = ({ city }: { city: string }) => {
             </div>
           </div>
         </div>
+
+        <button
+          type="button"
+          onClick={onSelect}
+          aria-pressed={isSelected}
+          aria-controls={isSelected ? FORECAST_PANEL_ID : undefined}
+          className={`w-full inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 font-medium border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 ${
+            isSelected
+              ? "bg-blue-600 text-white border-blue-600 hover:bg-blue-700"
+              : "bg-white text-blue-700 border-blue-200 hover:bg-blue-50"
+          }`}
+        >
+          <CalendarDaysIcon aria-hidden="true" className="w-4 h-4" />
+          {FORECAST_DAYS}-day forecast
+          <span className="sr-only"> for {data.name}</span>
+        </button>
       </div>
     </div>
   );

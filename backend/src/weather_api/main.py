@@ -1,130 +1,75 @@
-import datetime
-import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
-import requests
-from fastapi import FastAPI, Request
+import httpx2 as httpx
+from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from weather_api.constants import *
+from weather_api.cache import TTLCache
+from weather_api.clients.open_meteo import OpenMeteoClient
+from weather_api.clients.openweather import OpenWeatherClient
+from weather_api.config import Settings, get_settings
+from weather_api.db import create_engine, create_session_factory, init_db, seed_default_cities
+from weather_api.errors import register_exception_handlers
+from weather_api.routers import cities, forecast, health, weather
+from weather_api.services.forecast import ForecastService
+from weather_api.services.weather import WeatherService
 
-app = FastAPI(title="Weather API", debug=True)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.execute("CREATE TABLE IF NOT EXISTS cities (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created TEXT)")
-db.execute("CREATE TABLE IF NOT EXISTS searches (id INTEGER PRIMARY KEY AUTOINCREMENT, city TEXT, searched_at TEXT)")
-if db.execute("SELECT COUNT(*) FROM cities").fetchone()[0] == 0:
-    for c in ["Prague,CZ", "Barcelona,ES", "Banff,CA", "Dubai,AE"]:
-        db.execute("INSERT INTO cities (name, created) VALUES ('%s', '%s')" % (c, datetime.datetime.now()))
-    db.commit()
-
-cache = {}
+API_PREFIX = "/api/v1"
 
 
-def kelvin_to_celsius(k):
-    return k - 273.15
+def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+    """Build the application.
 
+    `transport` replaces the network layer of the shared HTTP client (tests use `httpx.MockTransport`).
+    """
+    settings = settings or get_settings()
 
-# old version, keeping just in case
-# def get_weather(city):
-#     res = requests.get(OPEN_WEATHER_URL, params={"q": city, "appid": OPEN_WEATHER_API_KEY, "units": "metric"})
-#     return res.json()
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        engine = create_engine(settings.database_url)
+        await init_db(engine)
+        session_factory = create_session_factory(engine)
+        if settings.seed_default_cities:
+            async with session_factory() as session:
+                await seed_default_cities(session)
 
+        # One pooled HTTP client for the whole process, closed on shutdown.
+        async with httpx.AsyncClient(timeout=settings.upstream_timeout_seconds, transport=transport) as http:
+            openweather = OpenWeatherClient(http, settings)
+            app.state.session_factory = session_factory
+            app.state.weather_service = WeatherService(
+                openweather, TTLCache(settings.weather_cache_ttl_seconds, settings.cache_max_entries)
+            )
+            app.state.forecast_service = ForecastService(
+                openweather,
+                OpenMeteoClient(http, settings),
+                TTLCache(settings.forecast_cache_ttl_seconds, settings.cache_max_entries),
+            )
+            yield
 
-def get_weather(city, units="metric"):
-    if city in cache:
-        return cache[city]
+        await engine.dispose()
 
-    url = OPEN_WEATHER_URL + "?q=" + city + "&appid=" + OPEN_WEATHER_API_KEY
-    print("calling " + url)
-    try:
-        res = requests.get(url)
-        data = res.json()
-    except Exception as e:
-        return {"error": str(e)}
+    app = FastAPI(title="Weather API", version="1.0.0", debug=settings.debug, lifespan=lifespan)
+    app.state.settings = settings
 
-    if data["cod"] != 200:
-        result = {"error": data["message"]}
-    else:
-        temp = data["main"]["temp"] - 273
-        feels_like = data["main"]["feels_like"] - 273
-        temp_min = data["main"]["temp_min"] - 273
-        temp_max = data["main"]["temp_max"] - 273
-        if units == "imperial":
-            temp = temp * 9 / 5 + 32
-            feels_like = feels_like * 9 / 5 + 32
-            temp_min = temp_min * 9 / 5 + 32
-            temp_max = temp_max * 9 / 5 + 32
-        result = {
-            "id": data["id"],
-            "name": data["name"],
-            "country": data["sys"]["country"],
-            "description": data["weather"][0]["description"],
-            "icon": data["weather"][0]["icon"],
-            "temp": int(temp),
-            "feelsLike": int(feels_like),
-            "temp_min": int(temp_min),
-            "temp_max": int(temp_max),
-            "pressure": data["main"]["pressure"],
-            "humidity": data["main"]["humidity"],
-            "windSpeed": data["wind"]["speed"],
-            "wind_deg": data["wind"]["deg"],
-            "visibility": data["visibility"],
-            "sunrise": datetime.datetime.fromtimestamp(data["sys"]["sunrise"]).strftime("%H:%M"),
-            "sunset": datetime.datetime.fromtimestamp(data["sys"]["sunset"]).strftime("%H:%M"),
-            "units": units,
-        }
-
-    cache[city] = result
-    return result
-
-
-@app.get("/health")
-async def health():
-    url = OPEN_WEATHER_URL + "?q=Prague,CZ&appid=" + OPEN_WEATHER_API_KEY
-    res = requests.get(url)
-    return {"status": "ok", "upstream": url, "upstream_status": res.status_code, "cached": len(cache)}
-
-
-@app.get("/weather")
-async def weather(city: str = None, units: str = "metric"):
-    db.execute(
-        "INSERT INTO searches (city, searched_at) VALUES ('" + str(city) + "', '" + str(datetime.datetime.now()) + "')"
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
     )
-    db.commit()
-    return get_weather(city, units)
+    register_exception_handlers(app)
+
+    # Probes stay unversioned at the root; the public API is versioned.
+    app.include_router(health.router)
+    api = APIRouter(prefix=API_PREFIX)
+    for module in (weather, cities, forecast):
+        api.include_router(module.router)
+    app.include_router(api)
+
+    return app
 
 
-@app.get("/cities")
-async def cities(search: str = ""):
-    rows = db.execute("SELECT id, name FROM cities WHERE name LIKE '%" + search + "%'").fetchall()
-    result = []
-    for row in rows:
-        searches = db.execute("SELECT COUNT(*) FROM searches WHERE city = '" + row[1] + "'").fetchone()[0]
-        result.append({"id": row[0], "name": row[1], "searches": searches, "weather": get_weather(row[1])})
-    return result
-
-
-@app.post("/cities")
-async def add_city(request: Request):
-    body = await request.json()
-    name = body["name"]
-    db.execute("INSERT INTO cities (name, created) VALUES ('%s', '%s')" % (name, datetime.datetime.now()))
-    db.commit()
-    return {"status": "ok"}
-
-
-@app.delete("/cities/{id}")
-async def delete_city(id, token: str = ""):
-    if token != ADMIN_TOKEN:
-        return {"error": "unauthorized"}
-    db.execute("DELETE FROM cities WHERE id = " + id)
-    db.commit()
-    return {"status": "ok"}
+app = create_app()
