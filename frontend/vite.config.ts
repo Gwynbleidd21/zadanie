@@ -7,11 +7,8 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     proxy: {
-      // The backend serves its routes at the root, so strip the /api prefix used by the frontend.
-      "/api": {
-        target: "http://localhost:8000",
-        rewrite: (path) => path.replace(/^\/api/, ""),
-      },
+      // The backend serves its versioned API under /api/v1, so paths are forwarded unchanged.
+      "/api": "http://localhost:8000",
     },
   },
 });

@@ -1,5 +1,5 @@
-/** Base path of our backend. In development Vite proxies it to the FastAPI server (see vite.config.ts). */
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
+/** Base URL of our versioned backend API. In development Vite proxies `/api` to FastAPI (see vite.config.ts). */
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api/v1";
 
 export class ApiError extends Error {
   readonly status: number;

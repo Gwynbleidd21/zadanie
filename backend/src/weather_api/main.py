@@ -1,147 +1,75 @@
-import datetime
-import logging
-import secrets
-import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
-import requests
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+import httpx2 as httpx
+from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from weather_api.config import get_settings
-from weather_api.routers import forecast
+from weather_api.cache import TTLCache
+from weather_api.clients.open_meteo import OpenMeteoClient
+from weather_api.clients.openweather import OpenWeatherClient
+from weather_api.config import Settings, get_settings
+from weather_api.db import create_engine, create_session_factory, init_db, seed_default_cities
+from weather_api.errors import register_exception_handlers
+from weather_api.routers import cities, forecast, health, weather
+from weather_api.services.forecast import ForecastService
+from weather_api.services.weather import WeatherService
 
-logger = logging.getLogger(__name__)
-settings = get_settings()
-
-app = FastAPI(title="Weather API", debug=settings.debug)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
-)
-
-app.include_router(forecast.router)
-
-bearer_scheme = HTTPBearer(auto_error=False)
+API_PREFIX = "/api/v1"
 
 
-def require_admin(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> None:
-    expected = settings.admin_token.get_secret_value()
-    if credentials is None or not secrets.compare_digest(credentials.credentials, expected):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing admin token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+    """Build the application.
+
+    `transport` replaces the network layer of the shared HTTP client (tests use `httpx.MockTransport`).
+    """
+    settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        engine = create_engine(settings.database_url)
+        await init_db(engine)
+        session_factory = create_session_factory(engine)
+        if settings.seed_default_cities:
+            async with session_factory() as session:
+                await seed_default_cities(session)
+
+        # One pooled HTTP client for the whole process, closed on shutdown.
+        async with httpx.AsyncClient(timeout=settings.upstream_timeout_seconds, transport=transport) as http:
+            openweather = OpenWeatherClient(http, settings)
+            app.state.session_factory = session_factory
+            app.state.weather_service = WeatherService(
+                openweather, TTLCache(settings.weather_cache_ttl_seconds, settings.cache_max_entries)
+            )
+            app.state.forecast_service = ForecastService(
+                openweather,
+                OpenMeteoClient(http, settings),
+                TTLCache(settings.forecast_cache_ttl_seconds, settings.cache_max_entries),
+            )
+            yield
+
+        await engine.dispose()
+
+    app = FastAPI(title="Weather API", version="1.0.0", debug=settings.debug, lifespan=lifespan)
+    app.state.settings = settings
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+    register_exception_handlers(app)
+
+    # Probes stay unversioned at the root; the public API is versioned.
+    app.include_router(health.router)
+    api = APIRouter(prefix=API_PREFIX)
+    for module in (weather, cities, forecast):
+        api.include_router(module.router)
+    app.include_router(api)
+
+    return app
 
 
-db = sqlite3.connect(settings.db_path, check_same_thread=False)
-db.execute("CREATE TABLE IF NOT EXISTS cities (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created TEXT)")
-db.execute("CREATE TABLE IF NOT EXISTS searches (id INTEGER PRIMARY KEY AUTOINCREMENT, city TEXT, searched_at TEXT)")
-if db.execute("SELECT COUNT(*) FROM cities").fetchone()[0] == 0:
-    for c in ["Prague,CZ", "Barcelona,ES", "Banff,CA", "Dubai,AE"]:
-        db.execute("INSERT INTO cities (name, created) VALUES (?, ?)", (c, str(datetime.datetime.now())))
-    db.commit()
-
-cache = {}
-
-
-def kelvin_to_celsius(k):
-    return k - 273.15
-
-
-def get_weather(city, units="metric"):
-    if city in cache:
-        return cache[city]
-
-    logger.debug("Fetching weather for %s", city)
-    try:
-        res = requests.get(
-            settings.openweather_url,
-            params={"q": city, "appid": settings.openweather_api_key.get_secret_value()},
-            timeout=settings.openweather_timeout_seconds,
-        )
-        data = res.json()
-    except (requests.RequestException, ValueError):
-        # Do not echo the exception: requests includes the full URL (with the API key) in its messages.
-        logger.exception("Weather upstream request failed for %s", city)
-        return {"error": "Weather service unavailable"}
-
-    if data["cod"] != 200:
-        result = {"error": data["message"]}
-    else:
-        temp = data["main"]["temp"] - 273
-        feels_like = data["main"]["feels_like"] - 273
-        temp_min = data["main"]["temp_min"] - 273
-        temp_max = data["main"]["temp_max"] - 273
-        if units == "imperial":
-            temp = temp * 9 / 5 + 32
-            feels_like = feels_like * 9 / 5 + 32
-            temp_min = temp_min * 9 / 5 + 32
-            temp_max = temp_max * 9 / 5 + 32
-        result = {
-            "id": data["id"],
-            "name": data["name"],
-            "country": data["sys"]["country"],
-            "description": data["weather"][0]["description"],
-            "icon": data["weather"][0]["icon"],
-            "temp": int(temp),
-            "feelsLike": int(feels_like),
-            "temp_min": int(temp_min),
-            "temp_max": int(temp_max),
-            "pressure": data["main"]["pressure"],
-            "humidity": data["main"]["humidity"],
-            "windSpeed": data["wind"]["speed"],
-            "wind_deg": data["wind"]["deg"],
-            "visibility": data["visibility"],
-            "sunrise": datetime.datetime.fromtimestamp(data["sys"]["sunrise"]).strftime("%H:%M"),
-            "sunset": datetime.datetime.fromtimestamp(data["sys"]["sunset"]).strftime("%H:%M"),
-            "units": units,
-        }
-
-    cache[city] = result
-    return result
-
-
-@app.get("/health")
-async def health():
-    return {"status": "ok"}
-
-
-@app.get("/weather")
-async def weather(city: str = None, units: str = "metric"):
-    db.execute("INSERT INTO searches (city, searched_at) VALUES (?, ?)", (city, str(datetime.datetime.now())))
-    db.commit()
-    return get_weather(city, units)
-
-
-@app.get("/cities")
-async def cities(search: str = ""):
-    rows = db.execute("SELECT id, name FROM cities WHERE name LIKE ?", (f"%{search}%",)).fetchall()
-    result = []
-    for row in rows:
-        searches = db.execute("SELECT COUNT(*) FROM searches WHERE city = ?", (row[1],)).fetchone()[0]
-        result.append({"id": row[0], "name": row[1], "searches": searches, "weather": get_weather(row[1])})
-    return result
-
-
-@app.post("/cities")
-async def add_city(request: Request):
-    body = await request.json()
-    name = body["name"]
-    db.execute("INSERT INTO cities (name, created) VALUES (?, ?)", (name, str(datetime.datetime.now())))
-    db.commit()
-    return {"status": "ok"}
-
-
-@app.delete("/cities/{id}", dependencies=[Depends(require_admin)])
-async def delete_city(id: int):
-    cursor = db.execute("DELETE FROM cities WHERE id = ?", (id,))
-    db.commit()
-    if cursor.rowcount == 0:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="City not found")
-    return {"status": "ok"}
+app = create_app()
