@@ -14,6 +14,9 @@ RUN uv sync --locked --no-install-project
 COPY . .
 RUN uv sync --locked
 
+RUN useradd --system --no-create-home app && chown -R app /app
+USER app
+
 EXPOSE 8000
 
-CMD ["uvicorn", "weather_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+CMD ["uvicorn", "weather_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
