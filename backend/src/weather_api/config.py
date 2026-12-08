@@ -12,6 +12,12 @@ class Settings(BaseSettings):
     openweather_api_key: SecretStr
     openweather_url: str = "https://api.openweathermap.org/data/2.5/weather"
     openweather_timeout_seconds: float = 5.0
+    openweather_geocoding_url: str = "https://api.openweathermap.org/geo/1.0/direct"
+
+    # Multi-day forecast: the free OpenWeather plan stops at 5 days, so daily forecasts come from Open-Meteo.
+    open_meteo_url: str = "https://api.open-meteo.com/v1/forecast"
+    forecast_cache_ttl_seconds: float = 30 * 60
+    forecast_cache_max_entries: int = 256
 
     admin_token: SecretStr
 

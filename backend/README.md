@@ -33,6 +33,7 @@ The API runs on http://localhost:8000 and its interactive docs on http://localho
 | ------------------------------------------ | --------------------------------------- |
 | `GET /weather?city=Prague,CZ&units=metric` | Current weather for a city              |
 | `GET /cities`                              | Saved cities with their current weather |
+| `GET /forecast?city=Prague,CZ&days=10&units=metric` | Daily forecast, 1–16 days (default 10). Coordinates from OpenWeather geocoding, forecast from [Open-Meteo](https://open-meteo.com/) |
 | `POST /cities`                             | Save a city                             |
 | `DELETE /cities/{id}`                      | Remove a saved city (needs `Authorization: Bearer <ADMIN_TOKEN>`) |
 | `GET /health`                              | Health check                            |

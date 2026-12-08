@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from weather_api.config import get_settings
+from weather_api.routers import forecast
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -22,6 +23,8 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+app.include_router(forecast.router)
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
