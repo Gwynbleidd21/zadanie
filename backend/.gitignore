@@ -13,3 +13,7 @@ wheels/
 .vscode/*
 .idea
 .DS_Store
+
+# Local configuration and data
+.env
+*.db
